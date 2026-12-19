@@ -131,21 +131,32 @@ jobs:
           import re, sys
 
           p = Path("device/drivers/ShengUfs/RootLayout.h")
-          src = p.read_text(encoding="utf-8")
-          new_src, n = re.subn(
-              r'(?P<pre>name|part|target|userdata|gpt|label|==|!=|strcmp|memcmp|match|equals)([^;\n]*?)"userdata"',
-              r'\g<pre>\g<2>"macos"',
-              src,
-              flags=re.IGNORECASE,
-          )
-          if n == 0:
-              print("No match in RootLayout.h; printing candidate lines:")
-              for i, line in enumerate(src.splitlines(), 1):
-                  if any(k in line.lower() for k in ("user", "gpt", "name", "part")):
-                      print(f"{i}: {line}")
+          lines = p.read_text(encoding="utf-8").splitlines(keepends=True)
+          patched = 0
+          out = []
+          for line in lines:
+              s = line.lstrip()
+              if not s.startswith("//") and not s.startswith("*"):
+                  if '"userdata"' in line:
+                      line = line.replace('"userdata"', '"macos"')
+                      patched += 1
+                  elif re.search(r"'u'\s*,\s*'s'\s*,\s*'e'\s*,\s*'r'\s*,\s*'d'\s*,\s*'a'\s*,\s*'t'\s*,\s*'a'", line):
+                      line = re.sub(
+                          r"'u'\s*,\s*'s'\s*,\s*'e'\s*,\s*'r'\s*,\s*'d'\s*,\s*'a'\s*,\s*'t'\s*,\s*'a'",
+                          "'m', 'a', 'c', 'o', 's'",
+                          line,
+                      )
+                      patched += 1
+              out.append(line)
+
+          if patched == 0:
+              print("ERROR: No code line patched! Printing lines 1..120 of RootLayout.h:")
+              for idx, l in enumerate(lines[:120], 1):
+                  print(f"{idx:3d}: {l}", end="")
               sys.exit(1)
-          p.write_text(new_src, encoding="utf-8")
-          print(f"Patched {n} occurrence(s) in {p}")
+
+          p.write_text("".join(out), encoding="utf-8")
+          print(f"Patched {patched} code line(s) in {p}")
           EOF
           git -C device/drivers/ShengUfs diff
       - uses: actions/checkout@v4
