@@ -124,6 +124,30 @@ jobs:
         with:
           path: device
           submodules: recursive
+      - name: Patch ShengUfs root partition name to macos (3-OS)
+        run: |
+          python3 - << 'EOF'
+          from pathlib import Path
+          import re, sys
+
+          p = Path("device/drivers/ShengUfs/RootLayout.h")
+          src = p.read_text(encoding="utf-8")
+          new_src, n = re.subn(
+              r'(?P<pre>name|part|target|userdata|gpt|label|==|!=|strcmp|memcmp|match|equals)([^;\n]*?)"userdata"',
+              r'\g<pre>\g<2>"macos"',
+              src,
+              flags=re.IGNORECASE,
+          )
+          if n == 0:
+              print("No match in RootLayout.h; printing candidate lines:")
+              for i, line in enumerate(src.splitlines(), 1):
+                  if any(k in line.lower() for k in ("user", "gpt", "name", "part")):
+                      print(f"{i}: {line}")
+              sys.exit(1)
+          p.write_text(new_src, encoding="utf-8")
+          print(f"Patched {n} occurrence(s) in {p}")
+          EOF
+          git -C device/drivers/ShengUfs diff
       - uses: actions/checkout@v4
         with:
           repository: UniXNU/UniXNU
