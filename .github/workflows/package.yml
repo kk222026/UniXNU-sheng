@@ -164,6 +164,48 @@ jobs:
           python3 - << 'EOF'
           from pathlib import Path
 
+          # 1) Add boot_reset_clear_bootloader() to device/package/BootReset.c
+          #    Clears PMIC SDAM 0x7148 bits 7:1 (bootloader=2 -> normal=0) once macOS reaches userspace
+          #    so normal Restart / Shut Down goes straight to Sharky 3-OS Boot Menu instead of Fastboot.
+          br_path = Path("device/package/BootReset.c")
+          if br_path.is_file():
+              br_src = br_path.read_text(encoding="utf-8")
+              br_addon = r'''
+
+          // Clear the PMIC SDAM reboot-reason cell (bits 7:1 -> 0 = normal boot) so normal macOS
+          // Restart / Shut Down boots straight back into Slot A (Sharky 3-OS menu) instead of Fastboot.
+          int boot_reset_clear_bootloader(char *text, unsigned cap) {
+            struct reset_maps m;
+            uint8_t before = 0xff, after = 0xff;
+            int rc = open_maps(&m, 1);
+            if (rc) {
+              if (text && cap) snprintf(text, cap, "clear refused: open=%d find=%d", rc, m.find);
+              unmap_all(&m);
+              return rc;
+            }
+            if (m.f.owner != m.a.ee) {
+              if (text && cap) snprintf(text, cap, "clear refused: apid %d owned by EE %d", m.f.apid, m.f.owner);
+              unmap_all(&m);
+              return 5;
+            }
+            rc = br_read8(m.obs, &m.a, m.f.apid, BR_REBOOT_CELL, &before);
+            if (!rc) {
+              uint8_t next = (uint8_t)(before & ~BR_REBOOT_MASK);
+              rc = br_write8(m.chn, m.f.apid, BR_REBOOT_CELL, next);
+              if (!rc) rc = br_read8(m.obs, &m.a, m.f.apid, BR_REBOOT_CELL, &after);
+              if (!rc && after != next) rc = 40;
+            }
+            if (text && cap) snprintf(text, cap, "clear: cell %02x -> %02x rc=%d", before, after, rc);
+            unmap_all(&m);
+            return rc ? 10 + rc : 0;
+          }
+          '''
+              br_path.write_text(br_src + br_addon, encoding="utf-8")
+              print("Injected boot_reset_clear_bootloader into", br_path)
+          else:
+              print("WARNING: device/package/BootReset.c not found, skipping reboot-reason clear hook")
+
+          # 2) Add debug.sheng_switch_slot_a sysctl to device/drivers/ShengUfs/NativeUfs.cpp
           p = Path("device/drivers/ShengUfs/NativeUfs.cpp")
           src = p.read_text(encoding="utf-8")
 
@@ -171,12 +213,12 @@ jobs:
           assert include_hook in src, "Missing pexpert.h include"
           src = src.replace(
               include_hook,
-              include_hook + '\nextern "C" {\n#include <sys/sysctl.h>\n}',
+              include_hook + '\nextern "C" {\n#include <sys/sysctl.h>\nint boot_reset_clear_bootloader(char *text, unsigned cap) __attribute__((weak_import));\n}',
               1,
           )
 
           addon = r'''
-          // ---- 3-OS Slot B -> Slot A switcher (debug.sheng_switch_slot_a, v3 audited) ----
+          // ---- 3-OS Slot B -> Slot A switcher + normal reboot reason (debug.sheng_switch_slot_a, v4) ----
           namespace {
           struct ShengGptHdr {
             uint8_t  Signature[8];
@@ -270,6 +312,15 @@ jobs:
               IOReturn st = hostScsiDir (slot, lun, tur, 6, 0, 0, 2000000, &scsi);
               hostSlotGive (slot, pooled);
               if (st == kIOReturnSuccess && scsi == 0) break;
+            }
+          }
+
+          static void shengClearRebootReason (void) {
+            if (&boot_reset_clear_bootloader) {
+              char msg[128];
+              msg[0] = '\0';
+              int rc = boot_reset_clear_bootloader (msg, sizeof (msg));
+              IOLog ("ShengSlotSwitch: reboot-reason %s (rc=%d)\n", msg, rc);
             }
           }
 
@@ -409,6 +460,7 @@ jobs:
             }
             IOLog ("ShengSlotSwitch: current bBootLunEn=%u\n", bootLun);
             if (bootLun == 1) {
+              shengClearRebootReason ();
               IOLog ("ShengSlotSwitch: already on Slot A (bBootLunEn=1), ready for Sharky menu\n");
               return 0;
             }
@@ -608,6 +660,7 @@ jobs:
             }
             uint32_t verifyLun = 0;
             shengQueryAttr (false, 0x00, &verifyLun);
+            shengClearRebootReason ();
             IOLog ("ShengSlotSwitch: SUCCESS Slot B->A, verify bBootLunEn=%u\n", verifyLun);
             return 0;
           }
@@ -631,7 +684,7 @@ jobs:
 
           src = src + "\n" + addon
           p.write_text(src, encoding="utf-8")
-          print("Injected debug.sheng_switch_slot_a (v3 audited) into", p)
+          print("Injected debug.sheng_switch_slot_a (v4 with reboot-reason clear) into", p)
           EOF
       - uses: actions/checkout@v4
         with:
