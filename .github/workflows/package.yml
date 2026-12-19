@@ -176,7 +176,7 @@ jobs:
           )
 
           addon = r'''
-          // ---- 3-OS Slot B -> Slot A switcher (debug.sheng_switch_slot_a) ----
+          // ---- 3-OS Slot B -> Slot A switcher (debug.sheng_switch_slot_a, v3 audited) ----
           namespace {
           struct ShengGptHdr {
             uint8_t  Signature[8];
@@ -273,6 +273,34 @@ jobs:
             }
           }
 
+          static IOReturn shengReadLun4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *dst) {
+            if (!gHost.ready || !dst || !blocks || lun > 5) return kIOReturnBadArgument;
+            uint8_t *out = static_cast<uint8_t *> (dst);
+            for (uint32_t i = 0; i < blocks; i++) {
+              const uint64_t curLba = lba + i;
+              bool pooled = false;
+              const UfsSlot slot = hostSlotTake (&pooled);
+              uint8_t cdb[10] = {
+                0x28, 0,
+                static_cast<uint8_t> (curLba >> 24), static_cast<uint8_t> (curLba >> 16),
+                static_cast<uint8_t> (curLba >> 8), static_cast<uint8_t> (curLba),
+                0, 0, 1, 0
+              };
+              uint32_t scsi = 0;
+              IOReturn status;
+              for (unsigned attempt = 0;; ++attempt) {
+                status = hostScsiDir (slot, lun, cdb, 10, 2, 4096U, 10000000, &scsi);
+                if (!hostRetryable (status, scsi, attempt)) break;
+              }
+              if (status == kIOReturnSuccess) {
+                memcpy (out + static_cast<size_t> (i) * 4096, slot.data, 4096);
+              }
+              hostSlotGive (slot, pooled);
+              if (status != kIOReturnSuccess) return status;
+            }
+            return kIOReturnSuccess;
+          }
+
           static IOReturn shengQueryAttr (bool write, uint8_t idn, uint32_t *val) {
             if (!gHost.ready || !val) return kIOReturnNotReady;
             bool pooled = false;
@@ -281,7 +309,7 @@ jobs:
             if (hostClearUcd (slot, false)) {
               uint8_t *ucd = slot.ucd;
               ucd[0] = 0x16;
-              ucd[3] = 1;
+              ucd[3] = static_cast<uint8_t> (slot.entry);
               ucd[5] = write ? 0x81 : 0x01;
               ucd[12] = write ? 0x04 : 0x03;
               ucd[13] = idn;
@@ -380,6 +408,10 @@ jobs:
               return EIO;
             }
             IOLog ("ShengSlotSwitch: current bBootLunEn=%u\n", bootLun);
+            if (bootLun == 1) {
+              IOLog ("ShengSlotSwitch: already on Slot A (bBootLunEn=1), ready for Sharky menu\n");
+              return 0;
+            }
             if (bootLun != 2) {
               IOLog ("ShengSlotSwitch: expected bBootLunEn=2 (Slot B), aborting safely\n");
               return EINVAL;
@@ -400,7 +432,7 @@ jobs:
                 shengFreeWork (work, wcnt);
                 return ENOMEM;
               }
-              IOReturn rph = hostRead4k (lun, 1, 1, phBuf);
+              IOReturn rph = shengReadLun4k (lun, 1, 1, phBuf);
               if (rph != kIOReturnSuccess) {
                 IOLog ("ShengSlotSwitch: LUN %u priHdr read failed (0x%x)\n", lun, rph);
                 IOFree (phBuf, 4096); IOFree (bhBuf, 4096); continue;
@@ -411,7 +443,7 @@ jobs:
                        lun, ph->NumberOfPartitionEntries, static_cast<unsigned long long> (ph->AlternateLBA));
                 IOFree (phBuf, 4096); IOFree (bhBuf, 4096); continue;
               }
-              if (hostRead4k (lun, ph->AlternateLBA, 1, bhBuf) != kIOReturnSuccess) {
+              if (shengReadLun4k (lun, ph->AlternateLBA, 1, bhBuf) != kIOReturnSuccess) {
                 IOLog ("ShengSlotSwitch: LUN %u bakHdr read failed\n", lun);
                 IOFree (phBuf, 4096); IOFree (bhBuf, 4096); continue;
               }
@@ -433,15 +465,25 @@ jobs:
                 return ENOMEM;
               }
 
-              if (hostRead4k (lun, ph->PartitionEntryLBA, entBlks, peBuf) != kIOReturnSuccess ||
-                  hostRead4k (lun, bh->PartitionEntryLBA, entBlks, beBuf) != kIOReturnSuccess ||
-                  shengCrc32 (peBuf, entRaw) != ph->PartitionEntryArrayCRC32 ||
-                  shengCrc32 (beBuf, entRaw) != bh->PartitionEntryArrayCRC32) {
-                IOLog ("ShengSlotSwitch: LUN %u entries read/CRC mismatch (blks=%u)\n", lun, entBlks);
+              IOReturn rpe = shengReadLun4k (lun, ph->PartitionEntryLBA, entBlks, peBuf);
+              uint32_t pcrc = (rpe == kIOReturnSuccess) ? shengCrc32 (peBuf, entRaw) : 0;
+              if (rpe != kIOReturnSuccess || pcrc != ph->PartitionEntryArrayCRC32) {
+                IOLog ("ShengSlotSwitch: LUN %u priEnt fail (rpe=0x%x crc=0x%08x exp=0x%08x npe=%u blks=%u)\n",
+                       lun, rpe, pcrc, ph->PartitionEntryArrayCRC32, ph->NumberOfPartitionEntries, entBlks);
                 IOFree (peBuf, static_cast<size_t> (entBlks) * 4096);
                 IOFree (beBuf, static_cast<size_t> (entBlks) * 4096);
                 IOFree (phBuf, 4096); IOFree (bhBuf, 4096);
                 continue;
+              }
+
+              IOReturn rbe = shengReadLun4k (lun, bh->PartitionEntryLBA, entBlks, beBuf);
+              uint32_t bcrc = (rbe == kIOReturnSuccess) ? shengCrc32 (beBuf, entRaw) : 0;
+              if (rbe != kIOReturnSuccess || bcrc != bh->PartitionEntryArrayCRC32 ||
+                  bh->NumberOfPartitionEntries != ph->NumberOfPartitionEntries) {
+                IOLog ("ShengSlotSwitch: LUN %u bakEnt out-of-sync (rbe=0x%x crc=0x%08x exp=0x%08x), mirroring from verified priEnt\n",
+                       lun, rbe, bcrc, bh->PartitionEntryArrayCRC32);
+                memcpy (beBuf, peBuf, static_cast<size_t> (entBlks) * 4096);
+                bh->NumberOfPartitionEntries = ph->NumberOfPartitionEntries;
               }
 
               ShengGptEnt *ents = reinterpret_cast<ShengGptEnt *> (peBuf);
@@ -589,7 +631,7 @@ jobs:
 
           src = src + "\n" + addon
           p.write_text(src, encoding="utf-8")
-          print("Injected debug.sheng_switch_slot_a into", p)
+          print("Injected debug.sheng_switch_slot_a (v3 audited) into", p)
           EOF
       - uses: actions/checkout@v4
         with:
