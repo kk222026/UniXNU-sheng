@@ -164,30 +164,18 @@ jobs:
           python3 - << 'EOF'
           from pathlib import Path
 
-          # 1) Add boot_reset_clear_bootloader() to device/package/BootReset.c
-          #    Clears PMIC SDAM 0x7148 bits 7:1 (bootloader=2 -> normal=0) once macOS reaches userspace
-          #    so normal Restart / Shut Down goes straight to Sharky 3-OS Boot Menu instead of Fastboot.
+          # 1) Add compact boot_reset_clear_bootloader() to device/package/BootReset.c
           br_path = Path("device/package/BootReset.c")
           if br_path.is_file():
               br_src = br_path.read_text(encoding="utf-8")
               br_addon = r'''
 
-          // Clear the PMIC SDAM reboot-reason cell (bits 7:1 -> 0 = normal boot) so normal macOS
-          // Restart / Shut Down boots straight back into Slot A (Sharky 3-OS menu) instead of Fastboot.
-          int boot_reset_clear_bootloader(char *text, unsigned cap) {
+          int boot_reset_clear_bootloader(void) {
             struct reset_maps m;
             uint8_t before = 0xff, after = 0xff;
             int rc = open_maps(&m, 1);
-            if (rc) {
-              if (text && cap) snprintf(text, cap, "clear refused: open=%d find=%d", rc, m.find);
-              unmap_all(&m);
-              return rc;
-            }
-            if (m.f.owner != m.a.ee) {
-              if (text && cap) snprintf(text, cap, "clear refused: apid %d owned by EE %d", m.f.apid, m.f.owner);
-              unmap_all(&m);
-              return 5;
-            }
+            if (rc) { unmap_all(&m); return rc; }
+            if (m.f.owner != m.a.ee) { unmap_all(&m); return 5; }
             rc = br_read8(m.obs, &m.a, m.f.apid, BR_REBOOT_CELL, &before);
             if (!rc) {
               uint8_t next = (uint8_t)(before & ~BR_REBOOT_MASK);
@@ -195,17 +183,14 @@ jobs:
               if (!rc) rc = br_read8(m.obs, &m.a, m.f.apid, BR_REBOOT_CELL, &after);
               if (!rc && after != next) rc = 40;
             }
-            if (text && cap) snprintf(text, cap, "clear: cell %02x -> %02x rc=%d", before, after, rc);
             unmap_all(&m);
             return rc ? 10 + rc : 0;
           }
           '''
               br_path.write_text(br_src + br_addon, encoding="utf-8")
               print("Injected boot_reset_clear_bootloader into", br_path)
-          else:
-              print("WARNING: device/package/BootReset.c not found, skipping reboot-reason clear hook")
 
-          # 2) Add debug.sheng_switch_slot_a sysctl to device/drivers/ShengUfs/NativeUfs.cpp
+          # 2) Add compact debug.sheng_switch_slot_a sysctl to device/drivers/ShengUfs/NativeUfs.cpp
           p = Path("device/drivers/ShengUfs/NativeUfs.cpp")
           src = p.read_text(encoding="utf-8")
 
@@ -213,12 +198,12 @@ jobs:
           assert include_hook in src, "Missing pexpert.h include"
           src = src.replace(
               include_hook,
-              include_hook + '\nextern "C" {\n#include <sys/sysctl.h>\nint boot_reset_clear_bootloader(char *text, unsigned cap) __attribute__((weak_import));\n}',
+              include_hook + '\nextern "C" {\n#include <sys/sysctl.h>\nint boot_reset_clear_bootloader(void) __attribute__((weak_import));\n}',
               1,
           )
 
           addon = r'''
-          // ---- 3-OS Slot B -> Slot A switcher + normal reboot reason (debug.sheng_switch_slot_a, v4) ----
+          // ---- 3-OS Slot B -> Slot A switcher + reboot reason clear (v4.1 slim) ----
           namespace {
           struct ShengGptHdr {
             uint8_t  Signature[8];
@@ -250,19 +235,18 @@ jobs:
             uint32_t crc = 0xFFFFFFFFu;
             for (size_t i = 0; i < len; i++) {
               crc ^= data[i];
-              for (int b = 0; b < 8; b++) {
+              for (int b = 0; b < 8; b++)
                 crc = (crc >> 1) ^ (0xEDB88320u & static_cast<uint32_t> (-static_cast<int32_t> (crc & 1u)));
-              }
             }
             return ~crc;
           }
 
           static bool shengValidateGptHdr (const ShengGptHdr *h, uint64_t expectedLba) {
-            if (memcmp (h->Signature, "EFI PART", 8) != 0) return false;
-            if (h->HeaderSize < 92 || h->HeaderSize > 4096) return false;
-            if (h->SizeOfPartitionEntry != 128) return false;
-            if (h->NumberOfPartitionEntries == 0 || h->NumberOfPartitionEntries > 512) return false;
-            if (h->MyLBA != expectedLba) return false;
+            if (memcmp (h->Signature, "EFI PART", 8) != 0 ||
+                h->HeaderSize < 92 || h->HeaderSize > 4096 ||
+                h->SizeOfPartitionEntry != 128 ||
+                h->NumberOfPartitionEntries == 0 || h->NumberOfPartitionEntries > 512 ||
+                h->MyLBA != expectedLba) return false;
             ShengGptHdr tmp = *h;
             tmp.HeaderCRC32 = 0;
             return shengCrc32 (reinterpret_cast<const uint8_t *> (&tmp), h->HeaderSize) == h->HeaderCRC32;
@@ -279,21 +263,9 @@ jobs:
             return i;
           }
 
-          static bool shengNameEqAscii (const uint16_t *n, const char *a) {
-            int i = 0;
-            while (i < 36 && a[i] != 0) {
-              if (n[i] != static_cast<uint16_t> (static_cast<uint8_t> (a[i]))) return false;
-              i++;
-            }
-            return (i == 36 || n[i] == 0) && a[i] == 0;
-          }
-
           static bool shengIsSlotA (const uint16_t *n, int *baseLen) {
             int l = shengNameLen (n);
-            if (l >= 3 && n[l - 2] == '_' && n[l - 1] == 'a') {
-              *baseLen = l - 2;
-              return true;
-            }
+            if (l >= 3 && n[l - 2] == '_' && n[l - 1] == 'a') { *baseLen = l - 2; return true; }
             return false;
           }
 
@@ -304,8 +276,8 @@ jobs:
           }
 
           static void shengClearUnitAttention (uint8_t lun) {
-            uint8_t tur[6] = { 0, 0, 0, 0, 0, 0 };
-            for (int attempt = 0; attempt < 3; attempt++) {
+            uint8_t tur[6] = { 0 };
+            for (int a = 0; a < 3; a++) {
               bool pooled = false;
               const UfsSlot slot = hostSlotTake (&pooled);
               uint32_t scsi = 0;
@@ -315,24 +287,21 @@ jobs:
             }
           }
 
-          static void shengClearRebootReason (void) {
-            if (&boot_reset_clear_bootloader) {
-              char msg[128];
-              msg[0] = '\0';
-              int rc = boot_reset_clear_bootloader (msg, sizeof (msg));
-              IOLog ("ShengSlotSwitch: reboot-reason %s (rc=%d)\n", msg, rc);
-            }
+          static int shengClearRebootReason (void) {
+            return (&boot_reset_clear_bootloader) ? boot_reset_clear_bootloader () : -1;
           }
 
-          static IOReturn shengReadLun4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *dst) {
-            if (!gHost.ready || !dst || !blocks || lun > 5) return kIOReturnBadArgument;
-            uint8_t *out = static_cast<uint8_t *> (dst);
+          static IOReturn shengRwLun4k (bool write, uint8_t lun, uint64_t lba, uint32_t blocks, void *buf) {
+            if (!gHost.ready || !buf || !blocks || lun > 5) return kIOReturnBadArgument;
+            uint8_t *p = static_cast<uint8_t *> (buf);
             for (uint32_t i = 0; i < blocks; i++) {
               const uint64_t curLba = lba + i;
               bool pooled = false;
               const UfsSlot slot = hostSlotTake (&pooled);
+              if (write) memcpy (slot.data, p + static_cast<size_t> (i) * 4096, 4096);
               uint8_t cdb[10] = {
-                0x28, 0,
+                static_cast<uint8_t> (write ? 0x2a : 0x28),
+                static_cast<uint8_t> (write ? 0x08 : 0x00),
                 static_cast<uint8_t> (curLba >> 24), static_cast<uint8_t> (curLba >> 16),
                 static_cast<uint8_t> (curLba >> 8), static_cast<uint8_t> (curLba),
                 0, 0, 1, 0
@@ -340,12 +309,11 @@ jobs:
               uint32_t scsi = 0;
               IOReturn status;
               for (unsigned attempt = 0;; ++attempt) {
-                status = hostScsiDir (slot, lun, cdb, 10, 2, 4096U, 10000000, &scsi);
+                status = hostScsiDir (slot, lun, cdb, 10, write ? 1 : 2, 4096U, write ? 15000000 : 10000000, &scsi);
                 if (!hostRetryable (status, scsi, attempt)) break;
               }
-              if (status == kIOReturnSuccess) {
-                memcpy (out + static_cast<size_t> (i) * 4096, slot.data, 4096);
-              }
+              if (!write && status == kIOReturnSuccess)
+                memcpy (p + static_cast<size_t> (i) * 4096, slot.data, 4096);
               hostSlotGive (slot, pooled);
               if (status != kIOReturnSuccess) return status;
             }
@@ -376,41 +344,12 @@ jobs:
               if (status == kIOReturnSuccess) status = hostAwait (slot, 0, deadline, &ocs, nullptr, 0, false);
               if (status == kIOReturnSuccess) {
                 const uint8_t *rsp = ucd + kRspOffset;
-                if (rsp[6] != 0 || rsp[12] != (write ? 0x04 : 0x03) || rsp[13] != idn) {
-                  status = kIOReturnError;
-                } else if (!write) {
-                  *val = loadBe32 (rsp + 20);
-                }
+                if (rsp[6] != 0 || rsp[12] != (write ? 0x04 : 0x03) || rsp[13] != idn) status = kIOReturnError;
+                else if (!write) *val = loadBe32 (rsp + 20);
               }
             }
             hostSlotGive (slot, pooled);
             return status;
-          }
-
-          static IOReturn shengWriteLun4k (uint8_t lun, uint64_t lba, uint32_t blocks, const void *src) {
-            if (!gHost.ready || !src || !blocks || lun > 5) return kIOReturnBadArgument;
-            const uint8_t *p = static_cast<const uint8_t *> (src);
-            for (uint32_t i = 0; i < blocks; i++) {
-              const uint64_t curLba = lba + i;
-              bool pooled = false;
-              const UfsSlot slot = hostSlotTake (&pooled);
-              memcpy (slot.data, p + static_cast<size_t> (i) * 4096, 4096);
-              uint8_t cdb[10] = {
-                0x2a, 0x08,
-                static_cast<uint8_t> (curLba >> 24), static_cast<uint8_t> (curLba >> 16),
-                static_cast<uint8_t> (curLba >> 8), static_cast<uint8_t> (curLba),
-                0, 0, 1, 0
-              };
-              uint32_t scsi = 0;
-              IOReturn status;
-              for (unsigned attempt = 0;; ++attempt) {
-                status = hostScsiDir (slot, lun, cdb, 10, 1, 4096U, 15000000, &scsi);
-                if (!hostRetryable (status, scsi, attempt)) break;
-              }
-              hostSlotGive (slot, pooled);
-              if (status != kIOReturnSuccess) return status;
-            }
-            return kIOReturnSuccess;
           }
 
           static void shengSyncLun (uint8_t lun) {
@@ -427,9 +366,7 @@ jobs:
 
           struct ShengLunWork {
             uint8_t  lun;
-            uint32_t pairs;
             bool     hasBootAB;
-            uint8_t  bootAAttr6;
             uint8_t  bootBAttr6;
             uint8_t *priHdr;
             uint8_t *priEnt;
@@ -454,20 +391,13 @@ jobs:
           static int shengSwitchSlotBtoA (void) {
             if (!gHost.ready) return ENODEV;
             uint32_t bootLun = 0;
-            if (shengQueryAttr (false, 0x00, &bootLun) != kIOReturnSuccess) {
-              IOLog ("ShengSlotSwitch: failed to read bBootLunEn\n");
-              return EIO;
-            }
-            IOLog ("ShengSlotSwitch: current bBootLunEn=%u\n", bootLun);
+            if (shengQueryAttr (false, 0x00, &bootLun) != kIOReturnSuccess) return EIO;
             if (bootLun == 1) {
-              shengClearRebootReason ();
-              IOLog ("ShengSlotSwitch: already on Slot A (bBootLunEn=1), ready for Sharky menu\n");
+              int rr = shengClearRebootReason ();
+              IOLog ("ShengSlot: A rr=%d\n", rr);
               return 0;
             }
-            if (bootLun != 2) {
-              IOLog ("ShengSlotSwitch: expected bBootLunEn=2 (Slot B), aborting safely\n");
-              return EINVAL;
-            }
+            if (bootLun != 2) return EINVAL;
 
             ShengLunWork work[6];
             memset (work, 0, sizeof (work));
@@ -484,64 +414,46 @@ jobs:
                 shengFreeWork (work, wcnt);
                 return ENOMEM;
               }
-              IOReturn rph = shengReadLun4k (lun, 1, 1, phBuf);
-              if (rph != kIOReturnSuccess) {
-                IOLog ("ShengSlotSwitch: LUN %u priHdr read failed (0x%x)\n", lun, rph);
-                IOFree (phBuf, 4096); IOFree (bhBuf, 4096); continue;
-              }
               ShengGptHdr *ph = reinterpret_cast<ShengGptHdr *> (phBuf);
-              if (!shengValidateGptHdr (ph, 1) || ph->AlternateLBA < 10) {
-                IOLog ("ShengSlotSwitch: LUN %u priHdr invalid (npe=%u alt=%llu)\n",
-                       lun, ph->NumberOfPartitionEntries, static_cast<unsigned long long> (ph->AlternateLBA));
-                IOFree (phBuf, 4096); IOFree (bhBuf, 4096); continue;
-              }
-              if (shengReadLun4k (lun, ph->AlternateLBA, 1, bhBuf) != kIOReturnSuccess) {
-                IOLog ("ShengSlotSwitch: LUN %u bakHdr read failed\n", lun);
-                IOFree (phBuf, 4096); IOFree (bhBuf, 4096); continue;
-              }
               ShengGptHdr *bh = reinterpret_cast<ShengGptHdr *> (bhBuf);
-              if (!shengValidateGptHdr (bh, ph->AlternateLBA)) {
-                IOLog ("ShengSlotSwitch: LUN %u bakHdr invalid\n", lun);
+              if (shengRwLun4k (false, lun, 1, 1, phBuf) != kIOReturnSuccess ||
+                  !shengValidateGptHdr (ph, 1) || ph->AlternateLBA < 10 ||
+                  shengRwLun4k (false, lun, ph->AlternateLBA, 1, bhBuf) != kIOReturnSuccess ||
+                  !shengValidateGptHdr (bh, ph->AlternateLBA)) {
                 IOFree (phBuf, 4096); IOFree (bhBuf, 4096); continue;
               }
 
               const size_t entRaw = static_cast<size_t> (ph->NumberOfPartitionEntries) * ph->SizeOfPartitionEntry;
               const uint32_t entBlks = static_cast<uint32_t> ((entRaw + 4095) / 4096);
-              uint8_t *peBuf = static_cast<uint8_t *> (IOMalloc (static_cast<size_t> (entBlks) * 4096));
-              uint8_t *beBuf = static_cast<uint8_t *> (IOMalloc (static_cast<size_t> (entBlks) * 4096));
+              const size_t entAlloc = static_cast<size_t> (entBlks) * 4096;
+              uint8_t *peBuf = static_cast<uint8_t *> (IOMalloc (entAlloc));
+              uint8_t *beBuf = static_cast<uint8_t *> (IOMalloc (entAlloc));
               if (!peBuf || !beBuf) {
-                if (peBuf) IOFree (peBuf, static_cast<size_t> (entBlks) * 4096);
-                if (beBuf) IOFree (beBuf, static_cast<size_t> (entBlks) * 4096);
+                if (peBuf) IOFree (peBuf, entAlloc);
+                if (beBuf) IOFree (beBuf, entAlloc);
                 IOFree (phBuf, 4096); IOFree (bhBuf, 4096);
                 shengFreeWork (work, wcnt);
                 return ENOMEM;
               }
 
-              IOReturn rpe = shengReadLun4k (lun, ph->PartitionEntryLBA, entBlks, peBuf);
-              uint32_t pcrc = (rpe == kIOReturnSuccess) ? shengCrc32 (peBuf, entRaw) : 0;
-              if (rpe != kIOReturnSuccess || pcrc != ph->PartitionEntryArrayCRC32) {
-                IOLog ("ShengSlotSwitch: LUN %u priEnt fail (rpe=0x%x crc=0x%08x exp=0x%08x npe=%u blks=%u)\n",
-                       lun, rpe, pcrc, ph->PartitionEntryArrayCRC32, ph->NumberOfPartitionEntries, entBlks);
-                IOFree (peBuf, static_cast<size_t> (entBlks) * 4096);
-                IOFree (beBuf, static_cast<size_t> (entBlks) * 4096);
+              if (shengRwLun4k (false, lun, ph->PartitionEntryLBA, entBlks, peBuf) != kIOReturnSuccess ||
+                  shengCrc32 (peBuf, entRaw) != ph->PartitionEntryArrayCRC32) {
+                IOFree (peBuf, entAlloc); IOFree (beBuf, entAlloc);
                 IOFree (phBuf, 4096); IOFree (bhBuf, 4096);
                 continue;
               }
 
-              IOReturn rbe = shengReadLun4k (lun, bh->PartitionEntryLBA, entBlks, beBuf);
-              uint32_t bcrc = (rbe == kIOReturnSuccess) ? shengCrc32 (beBuf, entRaw) : 0;
-              if (rbe != kIOReturnSuccess || bcrc != bh->PartitionEntryArrayCRC32 ||
+              if (shengRwLun4k (false, lun, bh->PartitionEntryLBA, entBlks, beBuf) != kIOReturnSuccess ||
+                  shengCrc32 (beBuf, entRaw) != bh->PartitionEntryArrayCRC32 ||
                   bh->NumberOfPartitionEntries != ph->NumberOfPartitionEntries) {
-                IOLog ("ShengSlotSwitch: LUN %u bakEnt out-of-sync (rbe=0x%x crc=0x%08x exp=0x%08x), mirroring from verified priEnt\n",
-                       lun, rbe, bcrc, bh->PartitionEntryArrayCRC32);
-                memcpy (beBuf, peBuf, static_cast<size_t> (entBlks) * 4096);
+                memcpy (beBuf, peBuf, entAlloc);
                 bh->NumberOfPartitionEntries = ph->NumberOfPartitionEntries;
               }
 
               ShengGptEnt *ents = reinterpret_cast<ShengGptEnt *> (peBuf);
               uint32_t pairs = 0;
               bool hasBoot = false;
-              uint8_t ba6 = 0, bb6 = 0;
+              uint8_t bb6 = 0;
               for (uint32_t a = 0; a < ph->NumberOfPartitionEntries; a++) {
                 if (shengEmptyGuid (ents[a].TypeGUID)) continue;
                 int blen = 0;
@@ -550,9 +462,9 @@ jobs:
                   if (shengEmptyGuid (ents[b].TypeGUID)) continue;
                   if (shengMatchesSlotB (ents[a].Name, blen, ents[b].Name)) {
                     pairs++;
-                    if (shengNameEqAscii (ents[a].Name, "boot_a")) {
+                    if (blen == 4 && ents[a].Name[0] == 'b' && ents[a].Name[1] == 'o' &&
+                        ents[a].Name[2] == 'o' && ents[a].Name[3] == 't') {
                       hasBoot = true;
-                      ba6 = static_cast<uint8_t> ((ents[a].Attributes >> 48) & 0xFF);
                       bb6 = static_cast<uint8_t> ((ents[b].Attributes >> 48) & 0xFF);
                     }
                     break;
@@ -561,45 +473,26 @@ jobs:
               }
 
               if (pairs > 0) {
-                IOLog ("ShengSlotSwitch: LUN %u matched pairs=%u hasBoot=%d\n", lun, pairs, hasBoot ? 1 : 0);
                 ShengLunWork &w = work[wcnt++];
-                w.lun = lun;
-                w.pairs = pairs;
-                w.hasBootAB = hasBoot;
-                w.bootAAttr6 = ba6;
-                w.bootBAttr6 = bb6;
-                w.priHdr = phBuf;
-                w.priEnt = peBuf;
-                w.bakHdr = bhBuf;
-                w.bakEnt = beBuf;
-                w.entBlocks = entBlks;
-                w.entRawBytes = entRaw;
-                w.priEntLba = ph->PartitionEntryLBA;
-                w.bakEntLba = bh->PartitionEntryLBA;
-                w.bakHdrLba = ph->AlternateLBA;
+                w.lun = lun; w.hasBootAB = hasBoot; w.bootBAttr6 = bb6;
+                w.priHdr = phBuf; w.priEnt = peBuf; w.bakHdr = bhBuf; w.bakEnt = beBuf;
+                w.entBlocks = entBlks; w.entRawBytes = entRaw;
+                w.priEntLba = ph->PartitionEntryLBA; w.bakEntLba = bh->PartitionEntryLBA; w.bakHdrLba = ph->AlternateLBA;
                 if (hasBoot) foundBootAB = true;
               } else {
-                IOFree (peBuf, static_cast<size_t> (entBlks) * 4096);
-                IOFree (beBuf, static_cast<size_t> (entBlks) * 4096);
+                IOFree (peBuf, entAlloc); IOFree (beBuf, entAlloc);
                 IOFree (phBuf, 4096); IOFree (bhBuf, 4096);
               }
             }
 
-            if (!foundBootAB) {
-              IOLog ("ShengSlotSwitch: boot_a/boot_b not found, aborting safely\n");
-              shengFreeWork (work, wcnt);
-              return ENOENT;
-            }
+            if (!foundBootAB) { shengFreeWork (work, wcnt); return ENOENT; }
             for (int i = 0; i < wcnt; i++) {
               if (work[i].hasBootAB && (work[i].bootBAttr6 & 0x04) == 0) {
-                IOLog ("ShengSlotSwitch: boot_b not Active (ba=0x%02x bb=0x%02x), aborting safely\n",
-                       work[i].bootAAttr6, work[i].bootBAttr6);
                 shengFreeWork (work, wcnt);
                 return EINVAL;
               }
             }
 
-            // Apply B -> A swap on all slotted LUNs
             for (int i = 0; i < wcnt; i++) {
               ShengLunWork &w = work[i];
               ShengGptHdr *ph = reinterpret_cast<ShengGptHdr *> (w.priHdr);
@@ -613,18 +506,15 @@ jobs:
                 for (uint32_t b = 0; b < ph->NumberOfPartitionEntries; b++) {
                   if (shengEmptyGuid (pe[b].TypeGUID)) continue;
                   if (!shengMatchesSlotB (pe[a].Name, blen, pe[b].Name)) continue;
-
                   uint8_t tmp[16];
                   memcpy (tmp, pe[a].TypeGUID, 16);
                   memcpy (pe[a].TypeGUID, pe[b].TypeGUID, 16);
                   memcpy (pe[b].TypeGUID, tmp, 16);
                   memcpy (be[a].TypeGUID, pe[a].TypeGUID, 16);
                   memcpy (be[b].TypeGUID, pe[b].TypeGUID, 16);
-
                   uint8_t oldB = static_cast<uint8_t> ((pe[b].Attributes >> 48) & 0xFF);
                   uint8_t newB = static_cast<uint8_t> ((oldB & ~0x87u) | 0x01u);
-                  uint8_t newA = 0x7Fu;
-                  pe[a].Attributes = (pe[a].Attributes & ~(0xFFULL << 48)) | (static_cast<uint64_t> (newA) << 48);
+                  pe[a].Attributes = (pe[a].Attributes & ~(0xFFULL << 48)) | (0x7FULL << 48);
                   pe[b].Attributes = (pe[b].Attributes & ~(0xFFULL << 48)) | (static_cast<uint64_t> (newB) << 48);
                   be[a].Attributes = pe[a].Attributes;
                   be[b].Attributes = pe[b].Attributes;
@@ -635,33 +525,25 @@ jobs:
               bh->PartitionEntryArrayCRC32 = shengCrc32 (w.bakEnt, w.entRawBytes);
               bh->HeaderCRC32 = 0;
               bh->HeaderCRC32 = shengCrc32 (w.bakHdr, bh->HeaderSize);
-
               ph->PartitionEntryArrayCRC32 = shengCrc32 (w.priEnt, w.entRawBytes);
               ph->HeaderCRC32 = 0;
               ph->HeaderCRC32 = shengCrc32 (w.priHdr, ph->HeaderSize);
 
-              IOReturn st = shengWriteLun4k (w.lun, w.bakEntLba, w.entBlocks, w.bakEnt);
-              if (st == kIOReturnSuccess) st = shengWriteLun4k (w.lun, w.bakHdrLba, 1, w.bakHdr);
-              if (st == kIOReturnSuccess) st = shengWriteLun4k (w.lun, w.priEntLba, w.entBlocks, w.priEnt);
-              if (st == kIOReturnSuccess) st = shengWriteLun4k (w.lun, 1, 1, w.priHdr);
+              IOReturn st = shengRwLun4k (true, w.lun, w.bakEntLba, w.entBlocks, w.bakEnt);
+              if (st == kIOReturnSuccess) st = shengRwLun4k (true, w.lun, w.bakHdrLba, 1, w.bakHdr);
+              if (st == kIOReturnSuccess) st = shengRwLun4k (true, w.lun, w.priEntLba, w.entBlocks, w.priEnt);
+              if (st == kIOReturnSuccess) st = shengRwLun4k (true, w.lun, 1, 1, w.priHdr);
               shengSyncLun (w.lun);
-              if (st != kIOReturnSuccess) {
-                IOLog ("ShengSlotSwitch: write failed on LUN %u (0x%x)\n", w.lun, st);
-                shengFreeWork (work, wcnt);
-                return EIO;
-              }
+              if (st != kIOReturnSuccess) { shengFreeWork (work, wcnt); return EIO; }
             }
             shengFreeWork (work, wcnt);
 
             uint32_t targetLun = 1;
-            if (shengQueryAttr (true, 0x00, &targetLun) != kIOReturnSuccess) {
-              IOLog ("ShengSlotSwitch: failed to write bBootLunEn=1\n");
-              return EIO;
-            }
+            if (shengQueryAttr (true, 0x00, &targetLun) != kIOReturnSuccess) return EIO;
             uint32_t verifyLun = 0;
             shengQueryAttr (false, 0x00, &verifyLun);
-            shengClearRebootReason ();
-            IOLog ("ShengSlotSwitch: SUCCESS Slot B->A, verify bBootLunEn=%u\n", verifyLun);
+            int rr = shengClearRebootReason ();
+            IOLog ("ShengSlot: B->A lun=%u rr=%d\n", verifyLun, rr);
             return 0;
           }
 
@@ -670,21 +552,19 @@ jobs:
             int val = 0;
             int err = sysctl_handle_int (oidp, &val, 0, req);
             if (err || !req->newptr) return err;
-            if (val != 1) return EINVAL;
-            return shengSwitchSlotBtoA ();
+            return (val == 1) ? shengSwitchSlotBtoA () : EINVAL;
           }
           } // namespace
 
           SYSCTL_DECL (_debug);
           SYSCTL_PROC (_debug, OID_AUTO, sheng_switch_slot_a,
                        CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-                       0, 0, sheng_switch_slot_a_handler, "I",
-                       "Switch Qualcomm UFS A/B slot from B (macOS) to A (HyperOS/Win11)");
+                       0, 0, sheng_switch_slot_a_handler, "I", "");
           '''
 
           src = src + "\n" + addon
           p.write_text(src, encoding="utf-8")
-          print("Injected debug.sheng_switch_slot_a (v4 with reboot-reason clear) into", p)
+          print("Injected debug.sheng_switch_slot_a (v4.1 slim) into", p)
           EOF
       - uses: actions/checkout@v4
         with:
